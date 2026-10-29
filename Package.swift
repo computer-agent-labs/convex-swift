@@ -3,9 +3,11 @@
 
 import PackageDescription
 
+// Changed in computer-agent-labs/convex-swift: the binary target below is a release download with a universal macOS slice (FORK.md).
 let binaryTarget: Target = .binaryTarget(
   name: "ConvexMobileCoreRS",
-  path: "libconvexmobile-rs.xcframework"
+  url: "https://github.com/computer-agent-labs/convex-swift/releases/download/0.8.2-universal.1/libconvexmobile-rs.xcframework.zip",
+  checksum: "0e3a928dba7c3932e93b40e133356d2e87e66b4fcd8e55bb1597d746c4360ade"
 )
 
 let package = Package(
