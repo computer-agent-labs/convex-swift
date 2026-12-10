@@ -74,5 +74,5 @@ release's `--release` number) and compare:
 scripts/compare-slices.py <release zip's>/macos-arm64_x86_64/libconvexmobile.a DIR/work/target/x86_64-apple-darwin/release/libconvexmobile.a
 ```
 
-It passes when every Rust object is the same (add `--same-xcode` when you built with the release's Xcode, to require
-the C objects too).
+With `--same-xcode`, built with the Xcode the release names, it passes only when every object is the same: the full
+check. Without it, it checks the Rust objects only and nothing about the C ones (aws-lc, the crypto and TLS).

@@ -2,7 +2,7 @@
 # Makes one universal release of Convex Swift: upstream's release, unchanged but for its macOS library, which gains an
 # x86_64 slice built from source beside upstream's own arm64 slice, kept byte for byte.
 #
-#   scripts/build-universal.sh --version 0.9.0 [--release 1] [--repo OWNER/NAME] [--out DIR] [--convex-mobile-commit SHA]
+#   scripts/build-universal.sh --version 0.9.0 [--release 1] [--repo OWNER/NAME] [--out NEW_DIR] [--convex-mobile-commit SHA]
 #
 # 1. Clones convex/convex-swift at VERSION and checks its library is what this expects: an xcframework with exactly
 #    ios-arm64, ios-arm64-simulator and an arm64-only macos-arm64, and a Package.swift taking it by path.
@@ -58,7 +58,8 @@ MIN_MACOS=10.15   # Package.swift's own minimum
 
 OUT="${OUT:A}"
 WORK="$OUT/work"
-rm -rf "$OUT"
+# Everything is made afresh in OUT, so it must be new or empty: nothing else is deleted.
+[[ ! -e "$OUT" || -z "$(ls -A "$OUT")" ]] || fail "$OUT isn't empty: give a new or empty folder"
 mkdir -p "$WORK"
 
 echo "== convex-swift $VERSION"

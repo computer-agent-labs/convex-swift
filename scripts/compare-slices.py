@@ -4,9 +4,14 @@
     scripts/compare-slices.py RELEASE.a REBUILD.a [--same-xcode]
 
 Either may be universal: the x86_64 slice is taken. It prints how many Rust objects (`*.rcgu.o`) and other objects (the
-C code: aws-lc) are the same, and names the ones that differ. It passes when every object is the same. Without
---same-xcode, C objects that differ only because the two builds used different Xcode releases are allowed: Rust
-objects must still be the same. The archive's symbol table is not compared (it follows from the objects).
+C code: aws-lc, the crypto and TLS) are the same, and names the ones that differ.
+
+- With --same-xcode (both built with the Xcode the release names): passes only when every object is the same. This is
+  the full check.
+- Without it: passes when every Rust object is the same, and checks nothing about the C objects (any difference
+  there passes, not only one a different Xcode explains).
+
+The archive's symbol table is not compared (it follows from the objects).
 """
 import hashlib
 import subprocess
@@ -47,6 +52,8 @@ def members(path):
 def main():
   args = [a for a in sys.argv[1:] if not a.startswith('--')]
   same_xcode = '--same-xcode' in sys.argv
+  if len(args) != 2 or any(a not in ('--same-xcode',) for a in sys.argv[1:] if a.startswith('--')):
+    sys.exit(__doc__)
   with tempfile.TemporaryDirectory() as tmp:
     a, b = (members(thin(p, tmp)) for p in args[:2])
   if [n for n, _ in a] != [n for n, _ in b]:

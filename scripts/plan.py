@@ -2,10 +2,11 @@
 """Picks the next Convex Swift release to make universal, for the release workflow. Prints GitHub Actions outputs:
 `version=…` and `release=…`, both empty when there's nothing to do.
 
-With VERSION (and RELEASE, default 1) in the environment, it's that one, and it fails if the tag already exists.
-Otherwise it's the oldest of convex/convex-swift's published releases (not drafts or pre-releases, plain X.Y.Z tags) at
-or after FLOOR that has no X.Y.Z-universal.N tag here yet and isn't in SKIP, as release 1. One per run: the next run
-takes the next.
+With VERSION (and RELEASE, default 1) in the environment, it's that one, and it fails if a release with that tag
+already exists here. Otherwise it's the oldest of convex/convex-swift's published releases (not drafts or pre-releases,
+plain X.Y.Z tags) at or after FLOOR that has no published X.Y.Z-universal.N release here yet and isn't in SKIP, as
+release 1. One per run: the next run takes the next. Only published releases count as done: a tag a stopped run left
+without one is made again (the publish job pushes the same commit to it, or fails if it's another).
 Reads GitHub's API with GH_TOKEN; GITHUB_REPOSITORY names this repository.
 """
 import json
@@ -39,20 +40,21 @@ def api(path):
 
 def main():
   repo = os.environ['GITHUB_REPOSITORY']
-  ours = {t['name'] for t in api(f'repos/{repo}/tags')}
+  ours = api(f'repos/{repo}/releases')   # drafts included: the token can see them
   version, release = os.environ.get('VERSION', '').strip(), os.environ.get('RELEASE', '').strip() or '1'
   if version:
     if not PLAIN.fullmatch(version) or not re.fullmatch(r'[1-9]\d*', release):
       sys.exit(f'error: version must be like 0.9.0 and release a positive number (got {version!r}, {release!r})')
-    if f'{version}-universal.{release}' in ours:
-      sys.exit(f'error: {version}-universal.{release} already exists: give the next release number')
+    if any(r['tag_name'] == f'{version}-universal.{release}' for r in ours):
+      sys.exit(f'error: a release {version}-universal.{release} already exists here: give the next release number')
   else:
     upstream = []
     for r in api(f'repos/{UPSTREAM}/releases'):
       m = PLAIN.fullmatch(r['tag_name'])
       if m and not r['draft'] and not r['prerelease'] and tuple(map(int, m.groups())) >= FLOOR:
         upstream.append(tuple(map(int, m.groups())))
-    done = {tuple(map(int, m.groups())) for t in ours if (m := re.fullmatch(r'(\d+)\.(\d+)\.(\d+)-universal\.\d+', t))}
+    done = {tuple(map(int, m.groups())) for r in ours
+            if not r['draft'] and (m := re.fullmatch(r'(\d+)\.(\d+)\.(\d+)-universal\.\d+', r['tag_name']))}
     skipped = {tuple(map(int, v.split('.'))) for v in SKIP}
     todo = sorted(set(upstream) - done - skipped)
     version = '.'.join(map(str, todo[0])) if todo else ''

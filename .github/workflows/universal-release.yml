@@ -6,7 +6,7 @@
 #         Read-only: it runs other people's build scripts (cargo's), so it gets no write access and keeps no credentials.
 # publish checks everything build made against upstream again (scripts/verify-release.py), pushes the tag, makes a
 #         draft release with the zip, checks the draft's zip, then publishes it (releases here are immutable: locked
-#         once published) and checks the download. Anything that fails before publishing takes the draft and tag back.
+#         once published) and checks the download. A failed or cancelled run takes back what it hadn't published.
 name: Universal release
 
 on:
@@ -113,8 +113,12 @@ jobs:
           OUT="$RUNNER_TEMP/out" UP="$RUNNER_TEMP/upstream.git" ZIP=libconvexmobile-rs.xcframework.zip
           want=$(shasum -a 256 "$OUT/$ZIP" | cut -d' ' -f1)   # the zip verify-release.py checked
           auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          # A tag a stopped run left (with no release: plan.py made this version again) takes the same commit as a no-op.
           git -C "$UP" -c "http.https://github.com/.extraheader=$auth" push --quiet \
-            "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG:refs/tags/$TAG"
+            "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG:refs/tags/$TAG" || {
+            echo "::error::$TAG is already here at another commit, with no release: an earlier run left it. Delete it (gh api -X DELETE repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG) and run again."
+            exit 1
+          }
           touch "$RUNNER_TEMP/tag-pushed"
           # The notes are the verified commit's own FORK.md, not anything else the build job wrote.
           git -C "$UP" show "refs/tags/$TAG:FORK.md" > "$RUNNER_TEMP/notes.md"
@@ -140,16 +144,21 @@ jobs:
           [[ "$got" == "$want" ]] || { echo "error: the published zip is $got, not $want"; exit 1; }
           echo "published $TAG ($want)"
       - name: Take back an unpublished release
-        if: failure()
+        # Cancelled too: a stopped run must not leave a tag without a release.
+        if: failure() || cancelled()
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           [[ -e "$RUNNER_TEMP/tag-pushed" ]] || exit 0
-          if [[ -e "$RUNNER_TEMP/published" ]]; then
+          # GitHub, not this job's markers, says whether anything got published: a publish whose answer was lost still
+          # published, and a published release here is locked. Leave anything published alone, and its tag with it.
+          releases=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"$TAG\") | \"\(.id) \(.draft)\"")
+          if [[ -e "$RUNNER_TEMP/published" ]] || grep -q ' false$' <<< "$releases"; then
             echo "::error::$TAG is published and locked: it can't be taken back. Look at it now; a fix is a new release number."
             exit 1
           fi
-          if [[ -s "$RUNNER_TEMP/draft-id" ]]; then
-            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$(cat "$RUNNER_TEMP/draft-id")"
-          fi
+          while read -r id draft; do
+            [[ "$draft" == true ]] && gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+          done <<< "$releases"
           gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG"
