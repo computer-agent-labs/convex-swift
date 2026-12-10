@@ -1,3 +1,7 @@
+> **This is a republished build of Convex Swift with a universal (arm64 + x86_64) macOS library.** Use a
+> `<version>-universal.<n>` tag; [FORK.md](FORK.md) says what's different and how releases are made. Everything below is
+> upstream's README.
+
 # Convex for Swift
 
 The official Swift client for [Convex](https://www.convex.dev/).

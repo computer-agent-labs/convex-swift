@@ -1,0 +1,155 @@
+# Republishes each Convex Swift release with a universal macOS library (FORK.md). Daily, or by hand for one version.
+#
+# plan    picks the oldest upstream release without a <version>-universal.N tag here (or the one asked for).
+# build   runs scripts/build-universal.sh: works out what upstream's library was built from, builds the x86_64 slice,
+#         checks the bindings and upstream's arm64 slice, links a test program, and makes the release commit and zip.
+#         Read-only: it runs other people's build scripts (cargo's), so it gets no write access and keeps no credentials.
+# publish checks everything build made against upstream again (scripts/verify-release.py), pushes the tag, makes a
+#         draft release with the zip, checks the draft's zip, then publishes it (releases here are immutable: locked
+#         once published) and checks the download. Anything that fails before publishing takes the draft and tag back.
+name: Universal release
+
+on:
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'One Convex Swift version (like 0.9.0); empty: the next new upstream release'
+        required: false
+        default: ''
+      release:
+        description: 'Our release number for it, the N in <version>-universal.N (a new N when only our build changes)'
+        required: false
+        default: '1'
+      convex_mobile_commit:
+        description: "Only when it can't be worked out: the convex-mobile commit its library was built from (still checked)"
+        required: false
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: universal-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      release: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          RELEASE: ${{ inputs.release }}
+        run: python3 -I scripts/plan.py >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      # One Xcode, named, so the release says what built it and a rebuild with it gives the same bytes.
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE: ${{ needs.plan.outputs.release }}
+          CONVEX_MOBILE_COMMIT: ${{ inputs.convex_mobile_commit }}
+        run: |
+          scripts/build-universal.sh --version "$VERSION" --release "$RELEASE" --repo "$GITHUB_REPOSITORY" \
+            --out "$RUNNER_TEMP/out" ${CONVEX_MOBILE_COMMIT:+--convex-mobile-commit "$CONVEX_MOBILE_COMMIT"}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: |
+            ${{ runner.temp }}/out/libconvexmobile-rs.xcframework.zip
+            ${{ runner.temp }}/out/release.bundle
+            ${{ runner.temp }}/out/pins.json
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    needs: [plan, build]
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.plan.outputs.version }}-universal.${{ needs.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/out
+      - name: Verify against upstream
+        run: |
+          OUT="$RUNNER_TEMP/out" UP="$RUNNER_TEMP/upstream.git"
+          git clone --quiet --bare https://github.com/convex/convex-swift "$UP"
+          python3 -I scripts/verify-release.py "$OUT" "$UP" "$GITHUB_REPOSITORY" "$TAG"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          OUT="$RUNNER_TEMP/out" UP="$RUNNER_TEMP/upstream.git" ZIP=libconvexmobile-rs.xcframework.zip
+          want=$(shasum -a 256 "$OUT/$ZIP" | cut -d' ' -f1)   # the zip verify-release.py checked
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -C "$UP" -c "http.https://github.com/.extraheader=$auth" push --quiet \
+            "https://github.com/$GITHUB_REPOSITORY.git" "refs/tags/$TAG:refs/tags/$TAG"
+          touch "$RUNNER_TEMP/tag-pushed"
+          # The notes are the verified commit's own FORK.md, not anything else the build job wrote.
+          git -C "$UP" show "refs/tags/$TAG:FORK.md" > "$RUNNER_TEMP/notes.md"
+          # Draft first: releases here are immutable, locked (tag and assets) once published, so the asset is checked
+          # while it can still be taken back.
+          gh release create "$TAG" "$OUT/$ZIP" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Convex Swift ${TAG%%-*}, universal" --notes-file "$RUNNER_TEMP/notes.md"
+          id=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
+            --jq ".[] | select(.tag_name == \"$TAG\" and .draft) | .id")
+          [[ "$id" =~ ^[0-9]+$ ]] || { echo "error: no single draft release for $TAG ($id)"; exit 1; }
+          echo "$id" > "$RUNNER_TEMP/draft-id"
+          asset=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id" --jq ".assets[] | select(.name == \"$ZIP\") | .url")
+          got=$(gh api -H 'Accept: application/octet-stream' "$asset" | shasum -a 256 | cut -d' ' -f1)
+          [[ "$got" == "$want" ]] || { echo "error: the draft's zip is $got, not $want"; exit 1; }
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false --jq '.html_url'
+          touch "$RUNNER_TEMP/published"
+          # The download SwiftPM makes.
+          for _ in 1 2 3 4 5; do
+            got=$(curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$ZIP" \
+              | shasum -a 256 | cut -d' ' -f1) && [[ "$got" == "$want" ]] && break
+            sleep 10
+          done
+          [[ "$got" == "$want" ]] || { echo "error: the published zip is $got, not $want"; exit 1; }
+          echo "published $TAG ($want)"
+      - name: Take back an unpublished release
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ -e "$RUNNER_TEMP/tag-pushed" ]] || exit 0
+          if [[ -e "$RUNNER_TEMP/published" ]]; then
+            echo "::error::$TAG is published and locked: it can't be taken back. Look at it now; a fix is a new release number."
+            exit 1
+          fi
+          if [[ -s "$RUNNER_TEMP/draft-id" ]]; then
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$(cat "$RUNNER_TEMP/draft-id")"
+          fi
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG"
